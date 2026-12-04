@@ -317,6 +317,34 @@ class TomoGUI(QWidget):
         folder_layout.addWidget(refresh_btn2)
         left_layout.addLayout(folder_layout)
 
+        # Recon folder: autofilled to <data_folder>_rec but editable so
+        # the user can point View Try / View Full at recons that live
+        # somewhere other than the sibling "_rec" directory (moved to a
+        # scratch disk, produced by a colleague on a different host, …).
+        recon_layout = QHBoxLayout()
+        rf_label = QLabel("Recon Folder:")
+        rf_label.setStyleSheet("QLabel { font-size: 10.5pt; }")
+        recon_layout.addWidget(rf_label)
+        self.recon_path = QLineEdit()
+        self.recon_path.setMinimumWidth(200)
+        self.recon_path.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.recon_path.setStyleSheet("QLineEdit { font-size: 10.5pt; }")
+        self.recon_path.setPlaceholderText(
+            "autofilled to <data folder>_rec — edit if recons live elsewhere"
+        )
+        self.recon_path.setToolTip(
+            "Where View Try / View Full look for reconstruction output. "
+            "Auto-filled from the data folder on Browse; override to view "
+            "recons stored on another disk."
+        )
+        recon_layout.addWidget(self.recon_path, 1)
+        recon_browse_btn = QPushButton("Browse")
+        recon_browse_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
+        recon_browse_btn.setToolTip("Pick a recon folder on disk")
+        recon_browse_btn.clicked.connect(self.browse_recon_folder)
+        recon_layout.addWidget(recon_browse_btn)
+        left_layout.addLayout(recon_layout)
+
         # ==== TABS (Configs + Params) ====
         self.tabs = QTabWidget()
         # Enable the chevron scroll buttons on the tab bar and allow Elide
@@ -855,6 +883,15 @@ class TomoGUI(QWidget):
         self._roi_visual = None
         self._roi_start = None
 
+        # Scale bar state — rendered as a Qt overlay on top of the canvas
+        # widget so it's independent of whichever renderer (VisPy, pyqtgraph)
+        # draws the image. The underlying visuals-based approach silently
+        # no-ops on several VisPy driver combinations.
+        self._scalebar_enabled = True
+        self._scalebar_px_size_um = 1.0
+        self._scalebar_bar_widget = None
+        self._scalebar_text_widget = None
+
         if VISPY_AVAILABLE:
             # --- VisPy canvas (GPU-accelerated, requires OpenGL) ---
             try:
@@ -872,6 +909,16 @@ class TomoGUI(QWidget):
             self.canvas.events.mouse_move.connect(self._on_vispy_mouse_move)
             self.canvas.events.mouse_press.connect(self._on_vispy_mouse_click)
             self.canvas.events.mouse_release.connect(self._on_vispy_mouse_release)
+            # Redraw the scale bar when the user zooms or pans. VisPy's
+            # camera emits transform_change on every rect update, but the
+            # event name is backend-dependent so wrap in try.
+            try:
+                self.view.camera.events.transform_change.connect(
+                    self._update_scalebar)
+            except (AttributeError, KeyError):
+                # Fall back to a mouse-wheel / draw tick hook.
+                self.canvas.events.mouse_wheel.connect(
+                    lambda _ev: self._update_scalebar())
         else:
             # --- PyQtGraph canvas (software renderer, works over SSH X11) ---
             self._pg_image_item = pg.ImageItem()
@@ -888,6 +935,8 @@ class TomoGUI(QWidget):
                 self._pg_image_item.scene().sigMouseMoved,
                 rateLimit=30, slot=self._pg_mouse_moved
             )
+            # Redraw the scale bar when the user zooms or pans.
+            self._pg_view_box.sigRangeChanged.connect(self._update_scalebar)
 
         # Coordinate label
         coord_label = QLabel("(x,y):val ")
@@ -950,6 +999,43 @@ class TomoGUI(QWidget):
         self.max_input.editingFinished.connect(self.update_vmin_vmax)
         toolbar_row.addWidget(self.max_input)
 
+        # --- Scale bar controls -----------------------------------------
+        # Pixel size (µm) seeds the scale-bar auto-length math; prefilled
+        # from the raw HDF5 meta when a file is loaded (see _prefill_pixel_size).
+        self.scalebar_toggle = QCheckBox("Bar")
+        self.scalebar_toggle.setToolTip("Toggle scale bar overlay")
+        self.scalebar_toggle.setChecked(True)
+        self.scalebar_toggle.setStyleSheet("font-size: 11pt;")
+        self.scalebar_toggle.toggled.connect(self._on_scalebar_toggled)
+        toolbar_row.addWidget(self.scalebar_toggle)
+
+        px_label = QLabel(" µm/px")
+        px_label.setFixedWidth(55)
+        px_label.setStyleSheet("font-size: 11pt;")
+        toolbar_row.addWidget(px_label)
+        self.pixel_size_input = QDoubleSpinBox()
+        self.pixel_size_input.setDecimals(4)
+        self.pixel_size_input.setRange(0.0, 1e6)
+        self.pixel_size_input.setSingleStep(0.1)
+        self.pixel_size_input.setValue(1.0)
+        self.pixel_size_input.setFixedWidth(80)
+        self.pixel_size_input.setStyleSheet("font-size: 11pt;")
+        self.pixel_size_input.setToolTip(
+            "Pixel size in µm (per detector pixel). Auto-filled from the "
+            "HDF5 /measurement/instrument/detection_system/objective/resolution "
+            "key when available."
+        )
+        self.pixel_size_input.valueChanged.connect(self._on_pixel_size_changed)
+        toolbar_row.addWidget(self.pixel_size_input)
+
+        self.scalebar_length_label = QLabel("—")
+        self.scalebar_length_label.setFixedWidth(55)
+        self.scalebar_length_label.setStyleSheet(
+            "font-size: 11pt; color: #888;"
+        )
+        self.scalebar_length_label.setToolTip("Current scale-bar length")
+        toolbar_row.addWidget(self.scalebar_length_label)
+
         # Theme toggle button
         self.theme_toggle_btn = QPushButton("" if self.theme_manager.get_current_theme() == 'bright' else "")
         self.theme_toggle_btn.setFixedWidth(35)
@@ -969,6 +1055,8 @@ class TomoGUI(QWidget):
         self.canvas_widget.installEventFilter(self)
 
         canvas_slider_frame = QVBoxLayout()
+        canvas_slider_frame.setSpacing(2)
+        canvas_slider_frame.setContentsMargins(0, 0, 0, 0)
         if not VISPY_AVAILABLE:
             # Histogram LUT widget for manual level adjustment (pyqtgraph only)
             self._pg_hist = pg.HistogramLUTWidget(orientation='vertical')
@@ -982,24 +1070,26 @@ class TomoGUI(QWidget):
             canvas_slider_frame.addLayout(canvas_row)
         else:
             canvas_slider_frame.addWidget(self.canvas_widget)
-        slider_layout = QHBoxLayout()
+        # Image Index: slider on its own row (full-width), filename as a
+        # small line underneath — frees the slider to span the whole panel
+        # and keeps both rows tight so the image gets the vertical back.
         self.slice_slider = QSlider(Qt.Horizontal)
         self.slice_slider.setStyleSheet("""
-            QSlider::groove:horizontal { height: 20px; background: #ccc; border-radius: 5px; }
-            QSlider::handle:horizontal { background: #4CAF50; border: 1px solid #5c5c5c; width: 20px; height: 20px;
-                                            margin: -5px 0; border-radius: 10px; }
+            QSlider::groove:horizontal { height: 6px; background: #ccc; border-radius: 3px; }
+            QSlider::handle:horizontal { background: #4CAF50; border: 1px solid #5c5c5c; width: 12px; height: 12px;
+                                            margin: -3px 0; border-radius: 6px; }
         """)
-        # Give the slider a horizontal-expanding size policy, otherwise its
-        # natural ~100-px width leaves the groove looking like a tiny stub
-        # with the filename label and all other right-panel widgets eating
-        # the remaining space.
+        self.slice_slider.setFixedHeight(14)
         self.slice_slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        slider_layout.addWidget(QLabel("Image Index:"))
-        slider_layout.addWidget(self.slice_slider, 1)
+        canvas_slider_frame.addWidget(self.slice_slider)
+
         self.filename_label = QLabel("")
-        self.filename_label.setStyleSheet("font-size: 10pt; color: #aaa; padding-left: 6px;")
-        slider_layout.addWidget(self.filename_label)
-        canvas_slider_frame.addLayout(slider_layout)
+        self.filename_label.setStyleSheet(
+            "font-size: 9pt; color: #aaa; padding: 0px;"
+        )
+        self.filename_label.setFixedHeight(14)
+        self.filename_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        canvas_slider_frame.addWidget(self.filename_label)
         right_layout.addLayout(canvas_slider_frame, 8)
 
         # Tomolog section
@@ -1343,7 +1433,7 @@ class TomoGUI(QWidget):
         if not data_folder:
             return None
         proj_name = os.path.splitext(os.path.basename(proj_file))[0]
-        cor_txt = os.path.join(f"{data_folder}_rec", "try_center",
+        cor_txt = os.path.join(self._recon_folder(data_folder), "try_center",
                               proj_name, "center_of_rotation.txt")
         if not os.path.exists(cor_txt):
             return None
@@ -2953,6 +3043,10 @@ class TomoGUI(QWidget):
             new_val = max(0, min(self.slice_slider.maximum(), new_val))
             self.slice_slider.setValue(new_val)
             return True
+        # Keep the scale-bar overlay pinned to the lower-right whenever
+        # the canvas is resized (user drags the splitter, maximises, etc.).
+        if obj == self.canvas_widget and event.type() == QEvent.Resize:
+            self._update_scalebar()
         return super().eventFilter(obj, event)
 
     def browse_data_folder(self):
@@ -2962,10 +3056,46 @@ class TomoGUI(QWidget):
         dialog.setOption(QFileDialog.ShowDirsOnly, True)
         dialog.setDirectory(start_dir)
         if dialog.exec():
-            self.data_path.setText(dialog.selectedFiles()[0])
+            picked = dialog.selectedFiles()[0]
+            self.data_path.setText(picked)
+            # Autofill the recon folder to the sibling "_rec" dir. Only
+            # overwrite if the user hasn't typed a custom path already —
+            # prevents clobbering a manual override when they rebrowse.
+            current_recon = self.recon_path.text().strip()
+            if not current_recon or current_recon.endswith("_rec"):
+                self.recon_path.setText(f"{picked}_rec")
             self.refresh_main_table()
             # Auto-refresh batch file list when folder is selected
             #self._refresh_batch_file_list() #TODO:Need decide if remove the batch process tab
+
+    def browse_recon_folder(self):
+        """Pick a recon folder. Defaults to the current recon path or to
+        the sibling "_rec" dir of the data folder."""
+        current = self.recon_path.text().strip()
+        if not current:
+            df = self.data_path.text().strip()
+            current = f"{df}_rec" if df else os.path.expanduser("/")
+        dialog = QFileDialog(self, "Select recon folder")
+        dialog.setFileMode(QFileDialog.Directory)
+        dialog.setOption(QFileDialog.ShowDirsOnly, True)
+        dialog.setDirectory(current)
+        if dialog.exec():
+            self.recon_path.setText(dialog.selectedFiles()[0])
+            self.refresh_main_table()
+
+    def _recon_folder(self, data_folder=None):
+        """Return the active recon folder path.
+
+        Prefers the explicit value in the Recon Folder bar; falls back to
+        ``<data_folder>_rec`` if the user cleared it. ``data_folder``
+        defaults to the current Data Folder bar when None.
+        """
+        rp = self.recon_path.text().strip() if hasattr(self, 'recon_path') else ""
+        if rp:
+            return rp
+        if data_folder is None:
+            data_folder = self.data_path.text().strip()
+        return f"{data_folder}_rec" if data_folder else ""
 
     def _load_cor_data(self, data_folder, h5_files):
         """
@@ -3532,7 +3662,7 @@ class TomoGUI(QWidget):
                     'n_slices': 0, 'range': None}
         if not data_folder or not proj_name:
             return result
-        base = os.path.join(f"{data_folder}_rec", f"{proj_name}_rec")
+        base = os.path.join(self._recon_folder(data_folder), f"{proj_name}_rec")
         h5_path = f"{base}.h5"
         if os.path.isfile(h5_path):
             try:
@@ -3579,7 +3709,7 @@ class TomoGUI(QWidget):
                 mid_path = info['tiff_files'][len(info['tiff_files']) // 2]
                 arr = np.array(Image.open(mid_path)).astype(np.float32)
             else:
-                try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+                try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
                 tiffs = sorted(glob.glob(os.path.join(try_dir, "*.tiff")))
                 if not tiffs:
                     return (None, None)
@@ -4203,7 +4333,7 @@ class TomoGUI(QWidget):
         # last-line parse below.
         data_folder = self.data_path.text().strip()
         proj_name = os.path.splitext(os.path.basename(proj_file))[0]
-        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
         stale = os.path.join(try_dir, "center_of_rotation.txt")
         if os.path.exists(stale):
             try:
@@ -4411,7 +4541,7 @@ class TomoGUI(QWidget):
         data_folder = self.data_path.text().strip()
         filename = os.path.basename(filepath)
         proj_name = os.path.splitext(filename)[0]
-        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
         has_try = os.path.isdir(try_dir) and len(glob.glob(os.path.join(try_dir, "*.tiff"))) > 0
         full_info = self._resolve_full_recon(data_folder, proj_name)
         has_full = full_info['kind'] is not None
@@ -4600,6 +4730,7 @@ class TomoGUI(QWidget):
             "--idy", y,
             "--idz", z,
             "--note", note_value,
+            "--save-format", self._tomolog_save_format(),
         ]
         if vmin:
             cmd.extend(["--min", vmin])
@@ -5006,8 +5137,9 @@ class TomoGUI(QWidget):
         if pf is None:
             return
         data_folder, proj_file, proj_name = pf
+        self._prefill_pixel_size(proj_file)
 
-        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
         preview_files = sorted(glob.glob(os.path.join(try_dir, "*.tiff")))
         if not preview_files:
             self._blank_viewer()
@@ -5041,12 +5173,17 @@ class TomoGUI(QWidget):
         self.slice_slider.valueChanged.connect(self.update_try_slice)
         self._try_proj_name = proj_name
         self.update_try_slice()
+        # Full-range contrast on first paint — the percentile-based default
+        # in show_image() saturates bright out-of-FOV pixels on recons, which
+        # is what the user used to fix by hand with the Reset button.
+        self.reset_img_contrast()
 
     def view_full_reconstruction(self):
         pf = self._preflight_view("Full")
         if pf is None:
             return
         data_folder, proj_file, proj_name = pf
+        self._prefill_pixel_size(proj_file)
 
         info = self._resolve_full_recon(data_folder, proj_name)
 
@@ -5094,7 +5231,7 @@ class TomoGUI(QWidget):
             )
         else:
             self._blank_viewer()
-            base = os.path.join(f"{data_folder}_rec", f"{proj_name}_rec")
+            base = os.path.join(self._recon_folder(data_folder), f"{proj_name}_rec")
             self.log_output.append(
               f'<span style="color:red;">View Full: no reconstruction '
                 f'for {os.path.basename(proj_file)} \u2014 checked {base}.h5 and '
@@ -5113,6 +5250,10 @@ class TomoGUI(QWidget):
         self._current_source_file = os.path.basename(proj_file)
         self._current_view_mode = "full"
         self.update_full_slice()
+        # Full-range contrast on first paint — the percentile-based default
+        # in show_image() saturates bright out-of-FOV pixels on recons, which
+        # is what the user used to fix by hand with the Reset button.
+        self.reset_img_contrast()
 
     def _close_full_h5(self):
         """Close any open full-recon H5 handle. Safe to call repeatedly."""
@@ -5247,6 +5388,10 @@ class TomoGUI(QWidget):
 
     def _on_vispy_mouse_release(self, event):
         """Handle mouse release for ROI drawing"""
+        # Refresh the scale bar after every pan/zoom release, even when
+        # we're not drawing an ROI — covers the case where the camera
+        # events hook couldn't be connected.
+        self._update_scalebar()
         if not self._drawing_roi or self._roi_start is None:
             return
 
@@ -5454,6 +5599,193 @@ class TomoGUI(QWidget):
                 self._pg_apply_levels(self.vmin, self.vmax)
                 self._pg_view_box.autoRange()
 
+    # ===== SCALE BAR =====
+
+    @staticmethod
+    def _nice_round(x):
+        """Nearest {1, 2, 5} × 10^n not exceeding x. 500 µm beats 487."""
+        import math
+        if x <= 0:
+            return 1.0
+        exp = math.floor(math.log10(x))
+        frac = x / (10.0 ** exp)
+        for n in (5, 2, 1):
+            if frac >= n:
+                return n * (10.0 ** exp)
+        return 10.0 ** exp
+
+    def _read_pixel_size_from_h5(self, h5_path):
+        """Return pixel size in µm from the raw HDF5, or None.
+
+        Prefers the projection resolution key (already includes objective
+        magnification). Falls back to the bare detector pixel size, which
+        is a sensor-pixel value — reasonable default when no objective
+        resolution is stored.
+        """
+        if not h5_path or not isinstance(h5_path, str):
+            return None
+        if not h5_path.lower().endswith(('.h5', '.hdf', '.hdf5')):
+            return None
+        try:
+            with h5py.File(h5_path, 'r', locking=False) as f:
+                for key in (
+                    '/measurement/instrument/detection_system/objective/resolution',
+                    '/measurement/instrument/detector/pixel_size',
+                ):
+                    if key not in f:
+                        continue
+                    try:
+                        val = f[key][()]
+                        v = float(val if np.ndim(val) == 0 else val[0])
+                        if v > 0:
+                            return v
+                    except (TypeError, ValueError):
+                        continue
+        except (OSError, KeyError):
+            return None
+        return None
+
+    def _prefill_pixel_size(self, h5_path):
+        """Called from the view handlers. Silent on failure — user can
+        type a value by hand. Blocks the spinbox signal so this doesn't
+        trigger a redraw before the image is actually on-screen."""
+        px = self._read_pixel_size_from_h5(h5_path)
+        if px is None:
+            return
+        try:
+            self.pixel_size_input.blockSignals(True)
+            self.pixel_size_input.setValue(px)
+        finally:
+            self.pixel_size_input.blockSignals(False)
+        self._scalebar_px_size_um = px
+
+    def _on_pixel_size_changed(self, value):
+        self._scalebar_px_size_um = float(value or 0)
+        self._update_scalebar()
+
+    def _on_scalebar_toggled(self, checked):
+        self._scalebar_enabled = bool(checked)
+        if not self._scalebar_enabled:
+            self._hide_scalebar()
+            self.scalebar_length_label.setText("—")
+        else:
+            self._update_scalebar()
+
+    def _hide_scalebar(self):
+        for w in (self._scalebar_bar_widget, self._scalebar_text_widget):
+            if w is not None:
+                try:
+                    w.hide()
+                except Exception:
+                    pass
+
+    def _ensure_scalebar_widgets(self):
+        if self._scalebar_bar_widget is not None:
+            return
+        parent = getattr(self, 'canvas_widget', None)
+        if parent is None:
+            return
+        self._scalebar_bar_widget = QLabel(parent)
+        self._scalebar_bar_widget.setStyleSheet(
+            "background-color: white; border: 1px solid black;"
+        )
+        self._scalebar_bar_widget.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._scalebar_text_widget = QLabel(parent)
+        self._scalebar_text_widget.setStyleSheet(
+            "color: white; background-color: rgba(0,0,0,170); "
+            "padding: 1px 5px; font-size: 10pt; font-weight: bold; "
+            "border: 1px solid black;"
+        )
+        self._scalebar_text_widget.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._scalebar_text_widget.setAlignment(Qt.AlignCenter)
+        self._scalebar_bar_widget.raise_()
+        self._scalebar_text_widget.raise_()
+
+    def _update_scalebar(self, *_args):
+        """Pick a round length that covers ~15% of the visible width in µm
+        and draw a Qt-overlay bar at the lower-right of the canvas widget.
+        Overlay approach rather than OpenGL visuals because several VisPy
+        driver combinations silently drop custom visuals."""
+        if not getattr(self, '_scalebar_enabled', True):
+            self._hide_scalebar()
+            return
+        if getattr(self, '_current_img', None) is None:
+            self._hide_scalebar()
+            return
+        px_size = float(getattr(self, '_scalebar_px_size_um', 0) or 0)
+        if px_size <= 0:
+            self._hide_scalebar()
+            self.scalebar_length_label.setText("—")
+            return
+        parent = getattr(self, 'canvas_widget', None)
+        if parent is None:
+            return
+
+        # How many screen pixels does one DATA pixel currently occupy?
+        # Image fits the view with aspect=1 lock, so computing from height
+        # (which actually fills the viewport) is more reliable than width.
+        img_h, img_w = self._current_img.shape[:2]
+        canvas_w = parent.width()
+        canvas_h = parent.height()
+        if canvas_w <= 0 or canvas_h <= 0 or img_h <= 0 or img_w <= 0:
+            return
+
+        if VISPY_AVAILABLE and hasattr(self, 'view'):
+            rect = self.view.camera.rect
+            data_w = float(rect.width) if rect.width > 0 else float(img_w)
+            data_h = float(rect.height) if rect.height > 0 else float(img_h)
+        elif hasattr(self, '_pg_view_box'):
+            (xmin, xmax), (ymin, ymax) = self._pg_view_box.viewRange()
+            data_w = max(1e-9, xmax - xmin)
+            data_h = max(1e-9, ymax - ymin)
+        else:
+            data_w = float(img_w)
+            data_h = float(img_h)
+
+        # aspect=1 → whichever axis is the limiting dimension decides the
+        # on-screen scale. Use min so the bar reflects the true px/µm ratio.
+        screen_per_data = min(canvas_w / data_w, canvas_h / data_h)
+        if screen_per_data <= 0:
+            self._hide_scalebar()
+            return
+        um_per_screen_px = px_size / screen_per_data
+        if um_per_screen_px <= 0:
+            self._hide_scalebar()
+            return
+
+        # Target ~15 % of the canvas width in µm, snap to a nice round value.
+        bar_um = self._nice_round(canvas_w * 0.15 * um_per_screen_px)
+        bar_screen_w = max(20, int(round(bar_um / um_per_screen_px)))
+        bar_screen_h = 6
+
+        self._ensure_scalebar_widgets()
+        if self._scalebar_bar_widget is None:
+            return
+
+        text = (f"{bar_um / 1000:g} mm"
+                if bar_um >= 1000 else f"{bar_um:g} µm")
+        self._scalebar_text_widget.setText(text)
+        self._scalebar_text_widget.adjustSize()
+
+        margin = 10
+        bar_w = min(bar_screen_w, canvas_w - 2 * margin)
+        bar_x = canvas_w - margin - bar_w
+        bar_y = canvas_h - margin - bar_screen_h
+        self._scalebar_bar_widget.setFixedSize(bar_w, bar_screen_h)
+        self._scalebar_bar_widget.move(bar_x, bar_y)
+
+        text_w = self._scalebar_text_widget.width()
+        text_h = self._scalebar_text_widget.height()
+        text_x = canvas_w - margin - max(text_w, bar_w) + (max(text_w, bar_w) - text_w) // 2
+        text_y = bar_y - text_h - 2
+        self._scalebar_text_widget.move(max(margin, text_x), max(margin, text_y))
+
+        self._scalebar_bar_widget.show()
+        self._scalebar_text_widget.show()
+        self._scalebar_bar_widget.raise_()
+        self._scalebar_text_widget.raise_()
+        self.scalebar_length_label.setText(text)
+
     def update_raw_slice(self):
         idx = self.slice_slider.value()
         self._remember_view()
@@ -5564,6 +5896,7 @@ class TomoGUI(QWidget):
             except Exception:
                 pass
             self._last_image_shape = (h, w)
+            self._update_scalebar()
             return
 
         # --- VisPy path ---
@@ -5587,6 +5920,9 @@ class TomoGUI(QWidget):
         self._last_image_shape = (h, w)
 
         self.canvas.update()
+        # Draw after the camera rect has settled so the bar sits in the
+        # right corner for the current zoom level.
+        self._update_scalebar()
 
 
 
@@ -5615,6 +5951,18 @@ class TomoGUI(QWidget):
     def get_note_value(self):
         note = self.note_input.text().strip()
         return f'"{note}"' if note else None
+
+    def _tomolog_save_format(self):
+        """Collapse the Data tab's --save-format value (h5nolinks | h5 |
+        h5sino | tiff) into tomolog's {tiff, h5} enum so tomolog reads the
+        right recon files. Without this tomolog defaults to tiff and can't
+        find h5-mode reconstructions."""
+        try:
+            _kind, w, _cb, _default = self.param_widgets['--save-format']
+            val = w.currentText() if hasattr(w, 'currentText') else str(w.text())
+        except (AttributeError, KeyError, TypeError):
+            val = 'h5'
+        return 'tiff' if val.strip().lower() == 'tiff' else 'h5'
 
     def help_tomolog(self):
         """Run the CLI `tomolog run -h` and show output in the GUI log."""
@@ -5727,7 +6075,8 @@ class TomoGUI(QWidget):
                 "--idx", x,
                 "--idy", y,
                 "--idz", z,
-                "--note", note_value
+                "--note", note_value,
+                "--save-format", self._tomolog_save_format(),
             ]
             if auto_contrast:
                 avmin, avmax = self._auto_contrast_for_file(input_fn)
@@ -5896,7 +6245,7 @@ class TomoGUI(QWidget):
             data_folder = self.data_path.text().strip()
             filename = file_info['filename']
             proj_name = os.path.splitext(filename)[0]
-            try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+            try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
 
             has_try = os.path.isdir(try_dir) and len(glob.glob(os.path.join(try_dir, "*.tiff"))) > 0
             has_full = self._resolve_full_recon(data_folder, proj_name)['kind'] is not None
@@ -5974,8 +6323,8 @@ class TomoGUI(QWidget):
 
     #         # Check reconstruction status
     #         proj_name = os.path.splitext(filename)[0]
-    #        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
-    #        full_dir = os.path.join(f"{data_folder}_rec", f"{proj_name}_rec")
+    #        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
+    #        full_dir = os.path.join(self._recon_folder(data_folder), f"{proj_name}_rec")
 
     #        has_try = os.path.isdir(try_dir) and len(glob.glob(os.path.join(try_dir, "*.tiff"))) > 0
     #        has_full = os.path.isdir(full_dir) and len(glob.glob(os.path.join(full_dir, "*.tiff"))) > 0
@@ -6571,7 +6920,7 @@ class TomoGUI(QWidget):
 
         data_folder = self.data_path.text().strip()
         proj_name = os.path.splitext(os.path.basename(proj_file))[0]
-        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
 
         # Seed COR: per-row (if the highlighted row has one) else top-bar.
         seed = ""
@@ -7156,7 +7505,7 @@ class TomoGUI(QWidget):
                     basename = os.path.basename(proj_file)
                     proj_name = os.path.splitext(basename)[0]
                     cor_txt = os.path.join(
-                        f"{data_folder}_rec", "try_center",
+                        self._recon_folder(data_folder), "try_center",
                         proj_name, 'center_of_rotation.txt')
 
                     # Read the AI's answer. Delegating to the shared helper
@@ -7742,7 +8091,7 @@ class TomoGUI(QWidget):
                 return None
             data_folder = self.data_path.text().strip()
             proj_name = os.path.splitext(filename)[0]
-            try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+            try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
             stale = os.path.join(try_dir, "center_of_rotation.txt")
             if os.path.exists(stale):
                 try:
