@@ -317,6 +317,34 @@ class TomoGUI(QWidget):
         folder_layout.addWidget(refresh_btn2)
         left_layout.addLayout(folder_layout)
 
+        # Recon folder: autofilled to <data_folder>_rec but editable so
+        # the user can point View Try / View Full at recons that live
+        # somewhere other than the sibling "_rec" directory (moved to a
+        # scratch disk, produced by a colleague on a different host, …).
+        recon_layout = QHBoxLayout()
+        rf_label = QLabel("Recon Folder:")
+        rf_label.setStyleSheet("QLabel { font-size: 10.5pt; }")
+        recon_layout.addWidget(rf_label)
+        self.recon_path = QLineEdit()
+        self.recon_path.setMinimumWidth(200)
+        self.recon_path.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.recon_path.setStyleSheet("QLineEdit { font-size: 10.5pt; }")
+        self.recon_path.setPlaceholderText(
+            "autofilled to <data folder>_rec — edit if recons live elsewhere"
+        )
+        self.recon_path.setToolTip(
+            "Where View Try / View Full look for reconstruction output. "
+            "Auto-filled from the data folder on Browse; override to view "
+            "recons stored on another disk."
+        )
+        recon_layout.addWidget(self.recon_path, 1)
+        recon_browse_btn = QPushButton("Browse")
+        recon_browse_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
+        recon_browse_btn.setToolTip("Pick a recon folder on disk")
+        recon_browse_btn.clicked.connect(self.browse_recon_folder)
+        recon_layout.addWidget(recon_browse_btn)
+        left_layout.addLayout(recon_layout)
+
         # ==== TABS (Configs + Params) ====
         self.tabs = QTabWidget()
         # Enable the chevron scroll buttons on the tab bar and allow Elide
@@ -1405,7 +1433,7 @@ class TomoGUI(QWidget):
         if not data_folder:
             return None
         proj_name = os.path.splitext(os.path.basename(proj_file))[0]
-        cor_txt = os.path.join(f"{data_folder}_rec", "try_center",
+        cor_txt = os.path.join(self._recon_folder(data_folder), "try_center",
                               proj_name, "center_of_rotation.txt")
         if not os.path.exists(cor_txt):
             return None
@@ -3028,10 +3056,46 @@ class TomoGUI(QWidget):
         dialog.setOption(QFileDialog.ShowDirsOnly, True)
         dialog.setDirectory(start_dir)
         if dialog.exec():
-            self.data_path.setText(dialog.selectedFiles()[0])
+            picked = dialog.selectedFiles()[0]
+            self.data_path.setText(picked)
+            # Autofill the recon folder to the sibling "_rec" dir. Only
+            # overwrite if the user hasn't typed a custom path already —
+            # prevents clobbering a manual override when they rebrowse.
+            current_recon = self.recon_path.text().strip()
+            if not current_recon or current_recon.endswith("_rec"):
+                self.recon_path.setText(f"{picked}_rec")
             self.refresh_main_table()
             # Auto-refresh batch file list when folder is selected
             #self._refresh_batch_file_list() #TODO:Need decide if remove the batch process tab
+
+    def browse_recon_folder(self):
+        """Pick a recon folder. Defaults to the current recon path or to
+        the sibling "_rec" dir of the data folder."""
+        current = self.recon_path.text().strip()
+        if not current:
+            df = self.data_path.text().strip()
+            current = f"{df}_rec" if df else os.path.expanduser("/")
+        dialog = QFileDialog(self, "Select recon folder")
+        dialog.setFileMode(QFileDialog.Directory)
+        dialog.setOption(QFileDialog.ShowDirsOnly, True)
+        dialog.setDirectory(current)
+        if dialog.exec():
+            self.recon_path.setText(dialog.selectedFiles()[0])
+            self.refresh_main_table()
+
+    def _recon_folder(self, data_folder=None):
+        """Return the active recon folder path.
+
+        Prefers the explicit value in the Recon Folder bar; falls back to
+        ``<data_folder>_rec`` if the user cleared it. ``data_folder``
+        defaults to the current Data Folder bar when None.
+        """
+        rp = self.recon_path.text().strip() if hasattr(self, 'recon_path') else ""
+        if rp:
+            return rp
+        if data_folder is None:
+            data_folder = self.data_path.text().strip()
+        return f"{data_folder}_rec" if data_folder else ""
 
     def _load_cor_data(self, data_folder, h5_files):
         """
@@ -3598,7 +3662,7 @@ class TomoGUI(QWidget):
                     'n_slices': 0, 'range': None}
         if not data_folder or not proj_name:
             return result
-        base = os.path.join(f"{data_folder}_rec", f"{proj_name}_rec")
+        base = os.path.join(self._recon_folder(data_folder), f"{proj_name}_rec")
         h5_path = f"{base}.h5"
         if os.path.isfile(h5_path):
             try:
@@ -3645,7 +3709,7 @@ class TomoGUI(QWidget):
                 mid_path = info['tiff_files'][len(info['tiff_files']) // 2]
                 arr = np.array(Image.open(mid_path)).astype(np.float32)
             else:
-                try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+                try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
                 tiffs = sorted(glob.glob(os.path.join(try_dir, "*.tiff")))
                 if not tiffs:
                     return (None, None)
@@ -4269,7 +4333,7 @@ class TomoGUI(QWidget):
         # last-line parse below.
         data_folder = self.data_path.text().strip()
         proj_name = os.path.splitext(os.path.basename(proj_file))[0]
-        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
         stale = os.path.join(try_dir, "center_of_rotation.txt")
         if os.path.exists(stale):
             try:
@@ -4477,7 +4541,7 @@ class TomoGUI(QWidget):
         data_folder = self.data_path.text().strip()
         filename = os.path.basename(filepath)
         proj_name = os.path.splitext(filename)[0]
-        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
         has_try = os.path.isdir(try_dir) and len(glob.glob(os.path.join(try_dir, "*.tiff"))) > 0
         full_info = self._resolve_full_recon(data_folder, proj_name)
         has_full = full_info['kind'] is not None
@@ -5075,7 +5139,7 @@ class TomoGUI(QWidget):
         data_folder, proj_file, proj_name = pf
         self._prefill_pixel_size(proj_file)
 
-        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
         preview_files = sorted(glob.glob(os.path.join(try_dir, "*.tiff")))
         if not preview_files:
             self._blank_viewer()
@@ -5167,7 +5231,7 @@ class TomoGUI(QWidget):
             )
         else:
             self._blank_viewer()
-            base = os.path.join(f"{data_folder}_rec", f"{proj_name}_rec")
+            base = os.path.join(self._recon_folder(data_folder), f"{proj_name}_rec")
             self.log_output.append(
               f'<span style="color:red;">View Full: no reconstruction '
                 f'for {os.path.basename(proj_file)} \u2014 checked {base}.h5 and '
@@ -6181,7 +6245,7 @@ class TomoGUI(QWidget):
             data_folder = self.data_path.text().strip()
             filename = file_info['filename']
             proj_name = os.path.splitext(filename)[0]
-            try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+            try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
 
             has_try = os.path.isdir(try_dir) and len(glob.glob(os.path.join(try_dir, "*.tiff"))) > 0
             has_full = self._resolve_full_recon(data_folder, proj_name)['kind'] is not None
@@ -6259,8 +6323,8 @@ class TomoGUI(QWidget):
 
     #         # Check reconstruction status
     #         proj_name = os.path.splitext(filename)[0]
-    #        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
-    #        full_dir = os.path.join(f"{data_folder}_rec", f"{proj_name}_rec")
+    #        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
+    #        full_dir = os.path.join(self._recon_folder(data_folder), f"{proj_name}_rec")
 
     #        has_try = os.path.isdir(try_dir) and len(glob.glob(os.path.join(try_dir, "*.tiff"))) > 0
     #        has_full = os.path.isdir(full_dir) and len(glob.glob(os.path.join(full_dir, "*.tiff"))) > 0
@@ -6856,7 +6920,7 @@ class TomoGUI(QWidget):
 
         data_folder = self.data_path.text().strip()
         proj_name = os.path.splitext(os.path.basename(proj_file))[0]
-        try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+        try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
 
         # Seed COR: per-row (if the highlighted row has one) else top-bar.
         seed = ""
@@ -7441,7 +7505,7 @@ class TomoGUI(QWidget):
                     basename = os.path.basename(proj_file)
                     proj_name = os.path.splitext(basename)[0]
                     cor_txt = os.path.join(
-                        f"{data_folder}_rec", "try_center",
+                        self._recon_folder(data_folder), "try_center",
                         proj_name, 'center_of_rotation.txt')
 
                     # Read the AI's answer. Delegating to the shared helper
@@ -8027,7 +8091,7 @@ class TomoGUI(QWidget):
                 return None
             data_folder = self.data_path.text().strip()
             proj_name = os.path.splitext(filename)[0]
-            try_dir = os.path.join(f"{data_folder}_rec", "try_center", proj_name)
+            try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
             stale = os.path.join(try_dir, "center_of_rotation.txt")
             if os.path.exists(stale):
                 try:
